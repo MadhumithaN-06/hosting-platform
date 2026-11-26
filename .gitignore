@@ -8,3 +8,5 @@ backend/data/
 *.db-wal
 *.db-shm
 *.log
+*.zip
+/frontend/
