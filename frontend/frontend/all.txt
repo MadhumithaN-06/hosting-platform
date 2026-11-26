@@ -1,0 +1,445 @@
+﻿=== src\App.tsx ===
+import { Routes, Route, Link } from 'react-router-dom';
+import Dashboard from './pages/Dashboard';
+import Workspace from './pages/Workspace';
+
+export default function App() {
+  return (
+    <>
+      <div className="topbar">
+        <h1>
+          <Link to="/" style={{ color: 'inherit', textDecoration: 'none' }}>
+            â¬¡ Hosting Automation Platform
+          </Link>
+        </h1>
+        <span className="badge">engineer dashboard</span>
+      </div>
+      <Routes>
+        <Route path="/" element={<Dashboard />} />
+        <Route path="/workspace/:requestId" element={<Workspace />} />
+      </Routes>
+    </>
+  );
+}
+=== src\pages\Workspace.tsx ===
+import { useEffect, useState, useCallback, useRef } from 'react';
+import { useParams } from 'react-router-dom';
+import CanvasEditor, { CanvasEditorHandle } from '../components/canvas/CanvasEditor';
+import LiveLogTerminal from '../components/terminal/LiveLogTerminal';
+import RequestDetailsModal from '../components/RequestDetailsModal';
+import { useToast } from '../components/Toast';
+import { RequestsAPI, CatalogAPI, DeploymentsAPI, CatalogItem, RequestItem } from '../api/client';
+
+export default function Workspace() {
+  const { requestId } = useParams<{ requestId: string }>();
+  const [request, setRequest] = useState<RequestItem | null>(null);
+  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+  const [spec, setSpec] = useState<{ nodes: any[]; edges: any[] } | null>(null);
+  const [graph, setGraph] = useState<{ nodes: any[]; edges: any[] }>({ nodes: [], edges: [] });
+  const [deploymentId, setDeploymentId] = useState<string | null>(null);
+  const [deployStatus, setDeployStatus] = useState<string>('IDLE');
+  const [resources, setResources] = useState<any[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const canvasRef = useRef<CanvasEditorHandle>(null);
+  const { showToast } = useToast();
+  const prevStatusRef = useRef<string>('IDLE');
+
+  useEffect(() => {
+    if (!requestId) return;
+    RequestsAPI.get(requestId).then(setRequest);
+    CatalogAPI.list().then(setCatalog);
+    RequestsAPI.getSpec(requestId).then((s) => {
+      setSpec(s);
+      setGraph({ nodes: s.nodes, edges: s.edges });
+    });
+  }, [requestId]);
+
+  const handleGraphChange = useCallback((nodes: any[], edges: any[]) => {
+    setGraph({ nodes, edges });
+  }, []);
+
+  const saveSpec = async () => {
+    if (!requestId) return;
+    setSaving(true);
+    try {
+      await RequestsAPI.saveSpec(requestId, graph.nodes, graph.edges);
+      showToast('Draft saved.', 'success');
+    } catch (e: any) {
+      showToast(`Failed to save draft: ${e.message}`, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deploy = async () => {
+    if (!requestId) return;
+    if (graph.nodes.length === 0) {
+      showToast('Add at least one resource to the canvas before deploying.', 'error');
+      return;
+    }
+    try {
+      await RequestsAPI.saveSpec(requestId, graph.nodes, graph.edges);
+      const { deploymentId: id } = await DeploymentsAPI.deploy(requestId);
+      setDeploymentId(id);
+      setDeployStatus('PENDING');
+      prevStatusRef.current = 'PENDING';
+      showToast('Deployment started â€” watch the live terminal.', 'info');
+      pollResources(id);
+    } catch (e: any) {
+      showToast(`Failed to start deployment: ${e.message}`, 'error');
+    }
+  };
+
+  const handleStatusChange = (status: string) => {
+    setDeployStatus(status);
+    if (status !== prevStatusRef.current) {
+      if (status === 'DEPLOYED') showToast('Deployment succeeded â€” all resources running.', 'success');
+      if (status === 'FAILED') showToast('Deployment failed â€” check the terminal for details.', 'error');
+      if (status === 'STOPPED') showToast('Deployment stopped.', 'info');
+      if (status === 'REMOVED') showToast('All resources removed.', 'info');
+      prevStatusRef.current = status;
+    }
+  };
+
+  const removeCartItem = (nodeId: string) => {
+    canvasRef.current?.removeNode(nodeId);
+  };
+
+  
+  const pollResources = (id: string) => {
+    const interval = setInterval(async () => {
+      try {
+        const [res, dep] = await Promise.all([
+          DeploymentsAPI.resources(id),
+          DeploymentsAPI.get(id),
+        ]);
+
+        setResources(res);
+        setDeployStatus(dep.status);
+
+        if (['DEPLOYED', 'FAILED', 'STOPPED', 'REMOVED'].includes(dep.status)) {
+          clearInterval(interval);
+        }
+      } catch (error) {
+        console.error('Failed to refresh deployment details:', error);
+        clearInterval(interval);
+        showToast('Could not refresh deployment details. Check the backend error.', 'error');
+      }
+    }, 2000);
+  };
+
+
+  const stopDeployment = async () => {
+    if (!deploymentId) return;
+    try {
+      await DeploymentsAPI.stop(deploymentId);
+      showToast('Stopping deploymentâ€¦', 'info');
+    } catch (e: any) {
+      showToast(`Failed to stop deployment: ${e.message}`, 'error');
+    }
+  };
+
+  const removeDeployment = async () => {
+    if (!deploymentId) return;
+    try {
+      await DeploymentsAPI.remove(deploymentId);
+      showToast('Removing deploymentâ€¦', 'info');
+    } catch (e: any) {
+      showToast(`Failed to remove deployment: ${e.message}`, 'error');
+    }
+  };
+
+  if (!spec) return <div className="empty-state">Loading workspaceâ€¦</div>;
+
+  const isDeploying = deployStatus === 'PENDING' || deployStatus === 'RUNNING';
+  const isDeployed = deployStatus === 'DEPLOYED';
+
+  return (
+    <div className="workspace">
+      <div className="canvas-area">
+        <CanvasEditor
+          ref={canvasRef}
+          catalog={catalog}
+          initialNodes={spec.nodes}
+          initialEdges={spec.edges}
+          onGraphChange={handleGraphChange}
+        />
+        <div className="deploy-bar">
+          <strong style={{ fontSize: 13 }}>{request?.title}</strong>
+          <span style={{ color: 'var(--text-dim)', fontSize: 12 }}>{graph.nodes.length} resource(s)</span>
+          <button className="details-btn" onClick={() => setShowDetails(true)}>
+            Details
+          </button>
+          <div style={{ flex: 1 }} />
+          <button className="btn-secondary" onClick={saveSpec} disabled={saving}>
+            {saving ? 'Savingâ€¦' : 'Save Draft'}
+          </button>
+          {!isDeployed && !isDeploying && (
+            <button className="btn-primary" onClick={deploy} disabled={graph.nodes.length === 0}>
+              â–¶ Deploy
+            </button>
+          )}
+          {isDeploying && (
+            <button className="btn-primary" disabled>
+              Deployingâ€¦
+            </button>
+          )}
+          {isDeployed && (
+            <>
+              <button className="btn-secondary" onClick={stopDeployment}>
+                â¸ Stop
+              </button>
+              <button className="btn-danger" onClick={removeDeployment}>
+                âœ• Remove
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="side-panel">
+        <div className="section-title">Resources To Deploy ({graph.nodes.length})</div>
+        <div className="cart-list">
+          {graph.nodes.length === 0 ? (
+            <div className="cart-empty">Drag items from the palette onto the canvas to add them here.</div>
+          ) : (
+            graph.nodes.map((n: any) => (
+              <div key={n.id} className="cart-row">
+                <div>
+                  <div className="name">{n.type}: {n.label}</div>
+                  <div className="meta">
+                    {n.config?.image} {n.config?.ports?.length ? `Â· ${n.config.ports.join(', ')}` : ''}
+                  </div>
+                </div>
+                {!isDeploying && !isDeployed && (
+                  <button className="cart-remove-btn" title="Remove from canvas" onClick={() => removeCartItem(n.id)}>
+                    âœ•
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="section-title">Live Deployment Terminal</div>
+        <LiveLogTerminal deploymentId={deploymentId} onStatus={handleStatusChange} />
+
+        <div className="section-title">Deployed Resources</div>
+        <div className="resource-list">
+          {resources.length === 0 && <p style={{ color: 'var(--text-dim)', fontSize: 12 }}>No resources yet.</p>}
+          {resources.map((r) => (
+            <div key={r.id} className="resource-row">
+              <div>
+                <div className="name">{r.name}</div>
+                <div className="meta">{r.image} Â· {r.external_id?.slice(0, 12)}</div>
+              </div>
+              <span className={`status-pill status-${r.status === 'RUNNING' ? 'DEPLOYED' : r.status}`}>{r.status}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {showDetails && requestId && <RequestDetailsModal requestId={requestId} onClose={() => setShowDetails(false)} />}
+    </div>
+  );
+}
+=== src\api\client.ts ===
+import axios from 'axios';
+
+export const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:4000';
+
+export const api = axios.create({ baseURL: `${API_BASE}/api` });
+
+export interface RequestItem {
+  id: string;
+  customer_email: string;
+  title: string;
+  status: string;
+  parsed_summary: { nodes: any[]; edges: any[] } | null;
+  created_at: string;
+}
+
+export interface CatalogItem {
+  type: 'server' | 'service' | 'database';
+  label: string;
+  image: string;
+  defaultPorts: string[];
+}
+
+export const RequestsAPI = {
+  list: (status?: string) => api.get<RequestItem[]>('/requests', { params: { status } }).then((r) => r.data),
+  get: (id: string) => api.get<RequestItem>(`/requests/${id}`).then((r) => r.data),
+  getSpec: (id: string) => api.get(`/requests/${id}/spec`).then((r) => r.data),
+  saveSpec: (id: string, nodes: any[], edges: any[]) => api.post(`/requests/${id}/spec`, { nodes, edges }).then((r) => r.data),
+  deployments: (id: string) => api.get(`/requests/${id}/deployments`).then((r) => r.data),
+};
+
+export const DeploymentsAPI = {
+  deploy: (requestId: string, specId?: string, driver?: string) =>
+    api.post(`/requests/${requestId}/deploy`, { specId, driver }).then((r) => r.data),
+  get: (id: string) => api.get(`/deployments/${id}`).then((r) => r.data),
+  resources: (id: string) => api.get(`/deployments/${id}/resources`).then((r) => r.data),
+  logs: (id: string) => api.get(`/deployments/${id}/logs`).then((r) => r.data),
+  stop: (id: string) => api.post(`/deployments/${id}/stop`).then((r) => r.data),
+  remove: (id: string) => api.post(`/deployments/${id}/remove`).then((r) => r.data),
+};
+
+export const CatalogAPI = {
+  list: () => api.get<CatalogItem[]>('/catalog').then((r) => r.data),
+};
+
+export const EmailAPI = {
+  simulate: (from: string, subject: string, body: string) =>
+    api.post('/webhooks/inbound-email', { from, subject, body }).then((r) => r.data),
+};
+=== src\components\RequestDetailsModal.tsx ===
+import { useEffect, useState } from 'react';
+import { RequestsAPI, RequestItem } from '../api/client';
+
+interface RequestDetailsModalProps {
+  requestId: string;
+  onClose: () => void;
+}
+
+export default function RequestDetailsModal({
+  requestId,
+  onClose,
+}: RequestDetailsModalProps) {
+  const [request, setRequest] = useState<RequestItem | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    RequestsAPI.get(requestId)
+      .then((data) => {
+        setRequest(data);
+        setLoading(false);
+      })
+      .catch((err: any) => {
+        setError(err.message || 'Failed to load request details.');
+        setLoading(false);
+      });
+  }, [requestId]);
+
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(0, 0, 0, 0.65)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 1000,
+        padding: 20,
+      }}
+      onClick={onClose}
+    >
+      <div
+        style={{
+          width: 'min(700px, 95vw)',
+          maxHeight: '85vh',
+          overflowY: 'auto',
+          background: 'var(--panel, #171923)',
+          border: '1px solid var(--border, #303342)',
+          borderRadius: 12,
+          padding: 24,
+          color: 'var(--text, #fff)',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: 20,
+          }}
+        >
+          <h2 style={{ margin: 0 }}>Request Details</h2>
+
+          <button
+            onClick={onClose}
+            className="btn-secondary"
+          >
+            Close
+          </button>
+        </div>
+
+        {loading && (
+          <div className="empty-state">
+            Loading request details...
+          </div>
+        )}
+
+        {error && (
+          <div style={{ color: '#ff6b6b' }}>
+            {error}
+          </div>
+        )}
+
+        {!loading && !error && request && (
+          <div>
+            <div style={{ marginBottom: 18 }}>
+              <div className="section-title">Title</div>
+              <div>{request.title}</div>
+            </div>
+
+            {'from' in request && (
+              <div style={{ marginBottom: 18 }}>
+                <div className="section-title">From</div>
+                <div>{(request as any).from}</div>
+              </div>
+            )}
+
+            {'sender' in request && (
+              <div style={{ marginBottom: 18 }}>
+                <div className="section-title">Sender</div>
+                <div>{(request as any).sender}</div>
+              </div>
+            )}
+
+            {'subject' in request && (
+              <div style={{ marginBottom: 18 }}>
+                <div className="section-title">Subject</div>
+                <div>{(request as any).subject}</div>
+              </div>
+            )}
+
+            {'body' in request && (
+              <div style={{ marginBottom: 18 }}>
+                <div className="section-title">Requirements</div>
+
+                <div
+                  style={{
+                    padding: 14,
+                    background: 'var(--input, #202331)',
+                    borderRadius: 8,
+                    whiteSpace: 'pre-wrap',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {(request as any).body}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <div className="section-title">Request ID</div>
+              <div
+                style={{
+                  fontFamily: 'monospace',
+                  fontSize: 12,
+                  color: 'var(--text-dim)',
+                }}
+              >
+                {requestId}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

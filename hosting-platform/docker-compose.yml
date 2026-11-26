@@ -1,0 +1,33 @@
+version: '3.8'
+
+# Runs the PLATFORM ITSELF in containers. The backend is given access to the
+# host's Docker socket so it can issue real docker commands for CUSTOMER
+# deployments (a separate, dynamically-created set of containers/networks).
+services:
+  backend:
+    build: ./backend
+    ports:
+      - '4000:4000'
+    environment:
+      - PORT=4000
+      - CORS_ORIGIN=http://localhost:5173
+      - INFRA_DRIVER=docker
+      - DOCKER_SOCKET_PATH=/var/run/docker.sock
+      - DB_FILE=/data/platform.db
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - backend_data:/data
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - '5173:5173'
+    environment:
+      - VITE_API_BASE=http://localhost:4000
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  backend_data:
